@@ -66,8 +66,82 @@ async function reviewModelAvailability() {
   return {status:info.status, networkEnabled:false};
 }
 
+
+// Preview context stays in volatile extension memory. No annotation or host
+// configuration is put in a tab URL or returned to the inspected web page.
+const modelPreviewTickets = new Map();
+const modelPreviewPage = () => chrome.runtime.getURL('review-model-preview.html');
+async function openModelPreview(data, signal) {
+  const now = Date.now();
+  for (const [token, ticket] of modelPreviewTickets)
+    if (ticket.expires <= now) modelPreviewTickets.delete(token);
+  if (modelPreviewTickets.size >= 8) throw Error('预览窗口过多，请稍后重试');
+  const token = crypto.randomUUID();
+  const ticket = {data:{expected:data.expected,itemId:data.itemId,expectedSourceHash:data.expectedSourceHash},
+    expires:now+120000,tabId:null};
+  modelPreviewTickets.set(token,ticket);
+  const discard = () => modelPreviewTickets.delete(token);
+  signal.addEventListener('abort',discard,{once:true});
+  try {
+    if (signal.aborted) throw reviewPreviewCancelled();
+    const tab = await chrome.tabs.create({url:modelPreviewPage()+'#'+token});
+    if (!Number.isInteger(tab.id) || signal.aborted) throw reviewPreviewCancelled();
+    ticket.tabId = tab.id;
+    return {opened:true,networkEnabled:false};
+  } catch (error) {
+    discard();
+    throw error;
+  } finally { signal.removeEventListener('abort',discard); }
+}
+async function readModelPreview(message, sender) {
+  const token = message.token;
+  const ticket = modelPreviewTickets.get(token);
+  if (sender.id !== chrome.runtime.id || sender.frameId !== 0 ||
+      typeof token !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(token) ||
+      sender.url !== modelPreviewPage()+'#'+token || !ticket ||
+      ticket.tabId !== sender.tab?.id || ticket.expires <= Date.now())
+    throw Error('预览凭据无效或已过期，请从批注编辑器重新打开');
+  modelPreviewTickets.delete(token); // One use; even failed requests require reopening.
+  return reviewLocalPreview(ticket.data,new AbortController().signal,'prepare');
+}
+async function prepareModelPreview(item, sourceHash) {
+  const annotation = Object.fromEntries(['text','observed','expected','reproduction'].map(key=>[key,item[key]??'']));
+  if (!annotation.text.trim() || Object.values(annotation).some(v=>typeof v!=='string'||v.length>4000))
+    throw Error('批注文本无效，未调用模型');
+  let result;
+  try { result = await nativeCodex({op:'review-model-prepare',annotation,sourceHash}); }
+  catch (_) { throw Error('本地模型请求预检失败，未调用模型'); }
+  if (result?.ok === true && result.status === 'disabled' && result.networkEnabled === false)
+    return {status:'disabled',networkEnabled:false};
+  const invalid = () => Error('本地模型预检回执无效，未调用模型');
+  const port = typeof result?.endpoint==='string' && /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/v1\/chat\/completions$/.exec(result.endpoint);
+  if (result?.ok!==true || result.status!=='configured_unverified' || result.networkEnabled!==false ||
+      result.requiresConsent!==true || result.dataScope!=='text-only' || result.kind!=='openai-compatible-local' ||
+      !port || Number(port[1])>65535 || typeof result.model!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(result.model) ||
+      !Number.isInteger(result.timeoutMs) || result.timeoutMs<1000 || result.timeoutMs>60000 ||
+      !Number.isInteger(result.maxOutputTokens) || result.maxOutputTokens<1 || result.maxOutputTokens>2048 ||
+      result.sourceHash!==sourceHash || typeof result.body!=='string' || result.body.length>100000 ||
+      typeof result.requestDigest!=='string' || !/^[a-f0-9]{64}$/.test(result.requestDigest)) throw invalid();
+  let body, user;
+  const exact = (value,keys) => value && typeof value==='object' && !Array.isArray(value) &&
+    Object.keys(value).length===keys.length && keys.every(k=>Object.hasOwn(value,k));
+  try {
+    body=JSON.parse(result.body);
+    if (!exact(body,['model','stream','max_tokens','messages']) || body.model!==result.model ||
+        body.stream!==false || body.max_tokens!==result.maxOutputTokens || !Array.isArray(body.messages) ||
+        body.messages.length!==2 || !body.messages.every(m=>exact(m,['role','content'])&&typeof m.content==='string') ||
+        body.messages[0].role!=='system' || body.messages[1].role!=='user') throw invalid();
+    user=JSON.parse(body.messages[1].content);
+  } catch (_) { throw invalid(); }
+  if (!exact(user,Object.keys(annotation)) || Object.keys(annotation).some(k=>user[k]!==annotation[k])) throw invalid();
+  const digest=await sha256Text(JSON.stringify({body:result.body,endpoint:result.endpoint,sourceHash,timeoutMs:result.timeoutMs}));
+  if (digest!==result.requestDigest) throw invalid();
+  return {status:result.status,networkEnabled:false,endpoint:result.endpoint,model:result.model,
+    timeoutMs:result.timeoutMs,maxOutputTokens:result.maxOutputTokens,body:result.body};
+}
+
 // Preview only: no external model, network, or write to decision history.
-async function reviewLocalPreview(data, signal, modelCheck = false) {
+async function reviewLocalPreview(data, signal, mode = 'local') {
   const lib = await ensureLibrary();
   if (await snapshot() !== data.expected) throw conflict();
   if (!Number.isSafeInteger(data.itemId) || data.itemId < 1) throw Error('批注编号无效');
@@ -82,7 +156,8 @@ async function reviewLocalPreview(data, signal, modelCheck = false) {
     throw error;
   }
   if (signal.aborted) throw reviewPreviewCancelled();
-  const candidate = modelCheck ? {...await reviewModelAvailability(),sourceHash} :
+  const candidate = mode === 'check' ? {...await reviewModelAvailability(),sourceHash} :
+    mode === 'open' ? {sourceHash} : mode === 'prepare' ? await prepareModelPreview(item,sourceHash) :
     await globalThis.KPReviewProvider.requestLocal({annotation:item,sourceHash,signal});
   if (signal.aborted) throw reviewPreviewCancelled();
   // The preview runs outside the storage queue. Verify both batch and actual
@@ -115,14 +190,16 @@ function reviewPreviewRequestId(data) {
 function reviewPreviewOwner(sender) {
   return JSON.stringify([sender.tab.id, sender.documentId || sender.url]);
 }
-async function startReviewPreview(data, sender, modelCheck = false) {
+async function startReviewPreview(data, sender, mode = 'local') {
   const requestId = reviewPreviewRequestId(data);
   const owner = reviewPreviewOwner(sender);
   reviewPreviewRequests.get(owner)?.controller.abort();
   const ticket = {requestId, controller:new AbortController()};
   reviewPreviewRequests.set(owner,ticket);
   try {
-    return await reviewLocalPreview(data,ticket.controller.signal,modelCheck);
+    const result = await reviewLocalPreview(data,ticket.controller.signal,mode);
+    if (mode === 'open') return {...await openModelPreview(data,ticket.controller.signal),sourceHash:result.sourceHash};
+    return result;
   } finally {
     if (reviewPreviewRequests.get(owner) === ticket) reviewPreviewRequests.delete(owner);
   }
@@ -461,6 +538,7 @@ async function projectRPC(op,data) {
   } catch(error){await projectSyncState(projectId,'error','浏览器批注已保留：'+error.message);throw error;}
 }
 async function handle(message, sender) {
+  if (message.op === 'review-model-preview-read') return readModelPreview(message,sender);
   if (sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0 || !/^(https?|file):/.test(sender.url || '')) throw Error('批注消息来源无效');
   switch (message.op) {
     case 'load': return serial(libraryLoad);
@@ -470,7 +548,8 @@ async function handle(message, sender) {
     case 'getAsset': return serial(()=>getBatchAsset(message.batchId,message.key));
     case 'prune': return serial(()=>pruneBatchAssets(message));
     case 'review-local-preview': return startReviewPreview(message, sender);
-    case 'review-model-check': return startReviewPreview(message, sender, true);
+    case 'review-model-check': return startReviewPreview(message, sender, 'check');
+    case 'review-model-preview-open': return startReviewPreview(message, sender, 'open');
     case 'review-local-preview-cancel': return cancelReviewPreview(message, sender);
     case 'review-decision-status': return serial(()=>reviewDecision(message,false));
     case 'review-decision-record': return serial(()=>reviewDecision(message,true));

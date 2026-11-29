@@ -157,6 +157,65 @@ async function save(page,text){const ui=page.locator('#kp-annotate-host');await 
    }
  });
 
+
+ await check('独立扩展页仅预览四字段请求，网页不能读取或触发预检',async()=>{
+   await ui.locator('[data-edit="1"]').click();
+   await ui.locator('.ka-review-state').filter({hasText:'尚未作出决定'}).waitFor();
+   await ui.locator('[name=review-proposal]').fill('人工建议保持原样');
+   await worker.evaluate(()=>{
+     globalThis.__previewOriginalSend=chrome.runtime.sendNativeMessage;
+     globalThis.__previewCalls=[];
+     chrome.runtime.sendNativeMessage=async(host,m)=>{
+       if(m.op!=='review-model-prepare')return __previewOriginalSend(host,m);
+       __previewCalls.push(m);
+       const endpoint='http://127.0.0.1:8080/v1/chat/completions',model='fixture-model',timeoutMs=5000;
+       const body=JSON.stringify({model,stream:false,max_tokens:512,messages:[
+         {role:'system',content:'synthetic fixture'},{role:'user',content:JSON.stringify(m.annotation)}]});
+       return {ok:true,status:'configured_unverified',networkEnabled:false,requiresConsent:true,dataScope:'text-only',
+         kind:'openai-compatible-local',endpoint,model,timeoutMs,maxOutputTokens:512,body,sourceHash:m.sourceHash,
+         requestDigest:await sha256Text(JSON.stringify({body,endpoint,sourceHash:m.sourceHash,timeoutMs}))};
+     };
+   });
+   let preview;
+   try {
+     const button=ui.locator('[data-action=review-model-preview-open]');
+     const before=context.pages().length;
+     await button.evaluate(el=>el.click());
+     assert.equal(context.pages().length,before);
+     [preview]=await Promise.all([context.waitForEvent('page'),button.click()]);
+     await preview.waitForURL('chrome-extension://'+id+'/review-model-preview.html#*');
+     await preview.locator('#prepare').waitFor();
+     assert.deepEqual(await worker.evaluate(()=>__previewCalls),[]);
+     const token=new URL(preview.url()).hash.slice(1);
+     const denied=await worker.evaluate(async token=>{
+       try {await handle({op:'review-model-preview-read',token},{id:chrome.runtime.id,tab:{id:1},frameId:0,url:'https://example.invalid/'});return false;}
+       catch (_) {return true;}
+     },token);
+     assert.equal(denied,true);
+     await preview.locator('#prepare').evaluate(el=>el.click());
+     assert.deepEqual(await worker.evaluate(()=>__previewCalls),[]);
+     await preview.locator('#prepare').click();
+     await preview.locator('#result').waitFor({state:'visible'});
+     assert.match(await preview.locator('#config').textContent(),/fixture-model/);
+     assert.match(await preview.locator('#body').textContent(),/请将标题改为新文案/);
+     const calls=await worker.evaluate(()=>__previewCalls);
+     assert.equal(calls.length,1);
+     assert.deepEqual(Object.keys(calls[0].annotation).sort(),['expected','observed','reproduction','text']);
+     assert.deepEqual(Object.keys(calls[0]).sort(),['annotation','op','sourceHash']);
+     assert.equal(await ui.locator('[name=review-proposal]').inputValue(),'人工建议保持原样');
+     assert.equal(await worker.evaluate(async()=>(await chrome.storage.local.get('kp-annotate-review-decisions-v1'))['kp-annotate-review-decisions-v1']),undefined);
+     await preview.reload();
+     await preview.locator('#prepare').click();
+     await preview.locator('#status').filter({hasText:'凭据无效或已过期'}).waitFor();
+     assert.equal(await worker.evaluate(()=>__previewCalls.length),1);
+   } finally {
+     if(preview)await preview.close();
+     await worker.evaluate(()=>{chrome.runtime.sendNativeMessage=__previewOriginalSend;delete globalThis.__previewOriginalSend;delete globalThis.__previewCalls;});
+     await page.bringToFront();
+     await ui.locator('[data-action=cancel]').click();
+   }
+ });
+
  await check('人工决定在原编辑器生成本地历史，拒绝脚本点击且不改 v1 原话',async()=>{
   await ui.locator('[data-edit="1"]').click();
   await ui.locator('.ka-review-draft').waitFor({state:'visible'});
