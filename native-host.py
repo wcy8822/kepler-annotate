@@ -615,6 +615,54 @@ def review_model_preflight(config, request):
                 requestDigest=hashlib.sha256(binding.encode("utf-8")).hexdigest())
 
 
+def _review_model_transport(config, request, expected_digest):
+    """Internal loopback transport; caller must establish consent separately.
+
+    Not exposed by Host.handle. Digest equality is not user authorization.
+    """
+    import http.client
+    preview = review_model_preflight(config, request)
+    if (preview.get("status") != "configured_unverified" or
+            not isinstance(expected_digest, str) or
+            preview.get("requestDigest") != expected_digest):
+        raise ReviewPreviewError("REVIEW_MODEL_REQUEST_CHANGED", "模型请求已变化，请重新预览")
+    port = int(preview["endpoint"].split(":")[2].split("/")[0])
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=preview["timeoutMs"] / 1000)
+    try:
+        conn.request("POST", "/v1/chat/completions", body=preview["body"].encode("utf-8"),
+                     headers={"Content-Type": "application/json", "Accept": "application/json"})
+        with conn.getresponse() as response:
+            if response.status != 200 or response.getheader("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                raise ReviewPreviewError("REVIEW_MODEL_RESPONSE_INVALID", "模型响应状态或类型无效")
+            raw = response.read(MAX_RESPONSE + 1)
+            if len(raw) > MAX_RESPONSE:
+                raise ReviewPreviewError("REVIEW_MODEL_RESPONSE_INVALID", "模型响应过大")
+    except (OSError, http.client.HTTPException):
+        raise ReviewPreviewError("REVIEW_MODEL_UNAVAILABLE", "本地模型请求失败或超时") from None
+    finally:
+        conn.close()
+    try:
+        result = json.loads(raw.decode("utf-8"))
+        choices = result["choices"]
+        if not isinstance(choices, list) or len(choices) != 1 or choices[0].get("finish_reason") != "stop":
+            raise ValueError("choice")
+        message = choices[0]["message"]
+        if (message.get("role") != "assistant" or "tool_calls" in message or "function_call" in message or
+                not isinstance(message.get("content"), str)):
+            raise ValueError("message")
+        candidate = json.loads(message["content"])
+        if (not isinstance(candidate, dict) or set(candidate) != {"proposal", "needsConfirmation"} or
+                not isinstance(candidate["proposal"], str) or not candidate["proposal"].strip() or
+                len(candidate["proposal"].encode("utf-16-le")) // 2 > 3000 or
+                type(candidate["needsConfirmation"]) is not bool):
+            raise ValueError("candidate")
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        raise ReviewPreviewError("REVIEW_MODEL_RESPONSE_INVALID", "模型建议格式无效") from None
+    return {"proposal": candidate["proposal"],
+            "needsConfirmation": candidate["needsConfirmation"] or not request["annotation"]["expected"].strip(),
+            "sourceHash": preview["sourceHash"], "requestDigest": expected_digest}
+
+
 class Host:
     def __init__(self, config):
         default_thread = config.get("defaultThread")

@@ -153,6 +153,65 @@ print("queued")
         self.assertFalse(Path(self.config["dataRoot"]).exists())
         self.assertEqual(self.calls(), [])
 
+
+    def test_review_model_transport_loopback_only(self):
+        import http.server
+        import threading
+        observed = []
+        replies = []
+
+        class Fixture(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                observed.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+                code, body = replies.pop(0)
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Fixture)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            config = {"kind": "openai-compatible-local",
+                      "endpoint": f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                      "model": "fixture-model", "timeoutMs": 5000, "maxOutputTokens": 512}
+            request = {"op": "review-model-prepare", "sourceHash": "a" * 64,
+                       "annotation": {"text": "合成标题", "observed": "", "expected": "", "reproduction": ""}}
+            preview = self.module.review_model_preflight(config, request)
+            execute = self.module._review_model_transport
+            digest = preview["requestDigest"]
+            self.host = self.module.Host(dict(self.config, reviewModel=config))
+            self.assertFalse(self.invoke(dict(request, op="review-model-send", requestDigest=digest))["ok"])
+            with self.assertRaises(self.module.ReviewPreviewError):
+                execute(config, request, "b" * 64)
+            self.assertEqual(observed, [])
+            def response(content, **extra):
+                return json.dumps({"choices": [{"finish_reason": "stop", "message": {
+                    "role": "assistant", "content": json.dumps(content), **extra}}]}).encode()
+            valid = {"proposal": "合成建议", "needsConfirmation": False}
+            replies.append((200, response(valid)))
+            result = execute(config, request, digest)
+            self.assertEqual(result, {"proposal": "合成建议", "needsConfirmation": True,
+                                      "sourceHash": request["sourceHash"], "requestDigest": digest})
+            self.assertEqual(observed[0], ("/v1/chat/completions", preview["body"].encode()))
+            for reply in ((302, b"{}"), (200, b"not json"),
+                          (200, response(valid, tool_calls=[])),
+                          (200, response(dict(valid, extra=True))),
+                          (200, response(dict(valid, proposal="x" * 3001)))):
+                replies.append(reply)
+                with self.assertRaises(self.module.ReviewPreviewError):
+                    execute(config, request, digest)
+            self.assertEqual(len(observed), 6)
+            self.assertFalse(Path(self.config["dataRoot"]).exists())
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+            server.server_close()
+
     def test_synthetic_preview_requires_explicit_test_host_opt_in(self):
         request_id = str(uuid.uuid4())
         request = {"op": "review-preview-request", "requestId": request_id,
