@@ -8,6 +8,9 @@ body{font:16px/1.6 system-ui,sans-serif;max-width:760px;margin:48px auto;padding
 <body><main><h1>模型请求预览</h1>
 <p>独立扩展页面。点击生成预览后，仅向本机 Native 主机提交已保存批注的四个文字字段以构造请求，不向模型发送。截图、网页地址及元素信息不包含在请求中。</p>
 <button id="prepare" type="button">生成只读预览</button>
-<p id="status" role="status">尚未生成预览。此页没有发送或授权按钮。</p>
-<section id="result" hidden><h2>拟发送目的地与限制</h2><pre id="config"></pre><h2>确切请求正文（JSON）</h2><pre id="body"></pre></section>
+<p id="status" role="status">尚未生成预览。模型发送默认关闭。</p>
+<section id="result" hidden><h2>拟发送目的地与限制</h2><pre id="config"></pre><h2>确切请求正文（JSON）</h2><pre id="body"></pre>
+<div id="send-controls" hidden><p>仅在本机已显式开启模型发送时可用。回环地址不保证模型服务离线；若服务继续转发，数据和费用由该服务处理。请核对以上正文，确认后才发送一次。此操作不是开发任务批准。</p>
+<button id="send" type="button" disabled>确认发送以上文字一次</button></div></section>
+<section id="send-result" hidden><h2>只读模型建议（未采纳）</h2><pre id="proposal"></pre><p id="confirmation"></p></section>
 </main><script src="review-model-preview.js"></script></body></html>

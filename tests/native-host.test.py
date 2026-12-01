@@ -185,7 +185,11 @@ print("queued")
             execute = self.module._review_model_transport
             digest = preview["requestDigest"]
             self.host = self.module.Host(dict(self.config, reviewModel=config))
-            self.assertFalse(self.invoke(dict(request, op="review-model-send", requestDigest=digest))["ok"])
+            send_request = dict(request, op="review-model-send", requestDigest=digest)
+            self.assertFalse(self.invoke(request)["sendEnabled"])
+            self.assertEqual(self.invoke(send_request)["code"], "REVIEW_MODEL_SEND_DISABLED")
+            self.host = self.module.Host(dict(self.config, reviewModel=config, enableLocalReviewModelSend="true"))
+            self.assertEqual(self.invoke(send_request)["code"], "REVIEW_MODEL_SEND_DISABLED")
             with self.assertRaises(self.module.ReviewPreviewError):
                 execute(config, request, "b" * 64)
             self.assertEqual(observed, [])
@@ -206,7 +210,62 @@ print("queued")
                 with self.assertRaises(self.module.ReviewPreviewError):
                     execute(config, request, digest)
             self.assertEqual(len(observed), 6)
+            self.host = self.module.Host(dict(self.config, reviewModel=config, enableLocalReviewModelSend=True))
+            self.assertTrue(self.invoke(request)["sendEnabled"])
+            self.assertEqual(self.invoke(dict(send_request, requestDigest="b" * 64))["code"], "REVIEW_MODEL_REQUEST_CHANGED")
+            self.assertEqual(self.invoke(dict(send_request, approved=True))["code"], "REVIEW_MODEL_INPUT_INVALID")
+            self.assertEqual(len(observed), 6)
+            replies.append((200, response(valid)))
+            self.assertEqual(self.invoke(send_request), dict(result, ok=True))
+            self.assertEqual(observed[-1], ("/v1/chat/completions", preview["body"].encode()))
+            self.assertEqual(len(observed), 7)
             self.assertFalse(Path(self.config["dataRoot"]).exists())
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+            server.server_close()
+
+    def test_review_model_network_deadline_stops_trickle_response(self):
+        import http.server
+        import signal
+        import threading
+        import time
+
+        class Fixture(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                try:
+                    for _ in range(30):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Fixture)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            config = {"kind": "openai-compatible-local",
+                      "endpoint": f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                      "model": "fixture-model", "timeoutMs": 1000, "maxOutputTokens": 512}
+            request = {"op": "review-model-prepare", "sourceHash": "a" * 64,
+                       "annotation": {"text": "合成标题", "observed": "", "expected": "", "reproduction": ""}}
+            digest = self.module.review_model_preflight(config, request)["requestDigest"]
+            alarm = signal.getsignal(signal.SIGALRM)
+            start = time.monotonic()
+            with self.assertRaises(self.module.ReviewPreviewError) as error:
+                self.module._review_model_transport(config, request, digest)
+            self.assertEqual(error.exception.code, "REVIEW_MODEL_UNAVAILABLE")
+            self.assertLess(time.monotonic() - start, 4)
+            self.assertEqual(signal.getsignal(signal.SIGALRM), alarm)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
         finally:
             server.shutdown()
             worker.join(timeout=5)

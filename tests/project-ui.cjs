@@ -165,7 +165,13 @@ async function save(page,text){const ui=page.locator('#kp-annotate-host');await 
    await worker.evaluate(()=>{
      globalThis.__previewOriginalSend=chrome.runtime.sendNativeMessage;
      globalThis.__previewCalls=[];
+     globalThis.__previewSends=[];
+     globalThis.__previewAllowSend=false;
      chrome.runtime.sendNativeMessage=async(host,m)=>{
+       if(m.op==='review-model-send'){
+         __previewSends.push(m);
+         return {ok:true,proposal:'合成模型建议',needsConfirmation:true,sourceHash:m.sourceHash,requestDigest:m.requestDigest};
+       }
        if(m.op!=='review-model-prepare')return __previewOriginalSend(host,m);
        __previewCalls.push(m);
        const endpoint='http://127.0.0.1:8080/v1/chat/completions',model='fixture-model',timeoutMs=5000;
@@ -173,6 +179,7 @@ async function save(page,text){const ui=page.locator('#kp-annotate-host');await 
          {role:'system',content:'synthetic fixture'},{role:'user',content:JSON.stringify(m.annotation)}]});
        return {ok:true,status:'configured_unverified',networkEnabled:false,requiresConsent:true,dataScope:'text-only',
          kind:'openai-compatible-local',endpoint,model,timeoutMs,maxOutputTokens:512,body,sourceHash:m.sourceHash,
+         sendEnabled:__previewAllowSend,
          requestDigest:await sha256Text(JSON.stringify({body,endpoint,sourceHash:m.sourceHash,timeoutMs}))};
      };
    });
@@ -208,9 +215,27 @@ async function save(page,text){const ui=page.locator('#kp-annotate-host');await 
      await preview.locator('#prepare').click();
      await preview.locator('#status').filter({hasText:'凭据无效或已过期'}).waitFor();
      assert.equal(await worker.evaluate(()=>__previewCalls.length),1);
+     assert.deepEqual(await worker.evaluate(()=>__previewSends),[]);
+     await preview.close();
+     await page.bringToFront();
+     await worker.evaluate(()=>{globalThis.__previewAllowSend=true;});
+     [preview]=await Promise.all([context.waitForEvent('page'),button.click()]);
+     await preview.locator('#prepare').click();
+     await preview.locator('#send').waitFor({state:'visible'});
+     await preview.locator('#send').evaluate(el=>el.click());
+     assert.deepEqual(await worker.evaluate(()=>__previewSends),[],'合成点击不得发送');
+     await preview.locator('#send').click();
+     await preview.locator('#send-result').waitFor({state:'visible'});
+     assert.equal(await preview.locator('#proposal').textContent(),'合成模型建议');
+     assert.equal(await preview.locator('#send').isDisabled(),true);
+     const sends=await worker.evaluate(()=>__previewSends);
+     assert.equal(sends.length,1);
+     assert.deepEqual(Object.keys(sends[0]).sort(),['annotation','op','requestDigest','sourceHash']);
+     assert.equal(await ui.locator('[name=review-proposal]').inputValue(),'人工建议保持原样');
+     assert.equal(await worker.evaluate(async()=>(await chrome.storage.local.get('kp-annotate-review-decisions-v1'))['kp-annotate-review-decisions-v1']),undefined);
    } finally {
      if(preview)await preview.close();
-     await worker.evaluate(()=>{chrome.runtime.sendNativeMessage=__previewOriginalSend;delete globalThis.__previewOriginalSend;delete globalThis.__previewCalls;});
+     await worker.evaluate(()=>{chrome.runtime.sendNativeMessage=__previewOriginalSend;delete globalThis.__previewOriginalSend;delete globalThis.__previewCalls;delete globalThis.__previewSends;delete globalThis.__previewAllowSend;});
      await page.bringToFront();
      await ui.locator('[data-action=cancel]').click();
    }

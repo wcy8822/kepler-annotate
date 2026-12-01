@@ -618,9 +618,10 @@ def review_model_preflight(config, request):
 def _review_model_transport(config, request, expected_digest):
     """Internal loopback transport; caller must establish consent separately.
 
-    Not exposed by Host.handle. Digest equality is not user authorization.
+    Digest equality is not user authorization.
     """
     import http.client
+    import signal
     preview = review_model_preflight(config, request)
     if (preview.get("status") != "configured_unverified" or
             not isinstance(expected_digest, str) or
@@ -628,7 +629,16 @@ def _review_model_transport(config, request, expected_digest):
         raise ReviewPreviewError("REVIEW_MODEL_REQUEST_CHANGED", "模型请求已变化，请重新预览")
     port = int(preview["endpoint"].split(":")[2].split("/")[0])
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=preview["timeoutMs"] / 1000)
+    def deadline(*_):
+        raise ReviewPreviewError("REVIEW_MODEL_UNAVAILABLE", "本地模型请求达到网络硬截止时间")
+    if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+        raise ReviewPreviewError("REVIEW_MODEL_UNAVAILABLE", "无法建立独立模型请求截止时间")
     try:
+        previous_alarm = signal.signal(signal.SIGALRM, deadline)
+    except (ValueError, OSError):
+        raise ReviewPreviewError("REVIEW_MODEL_UNAVAILABLE", "无法建立独立模型请求截止时间") from None
+    try:
+        signal.setitimer(signal.ITIMER_REAL, preview["timeoutMs"] / 1000)
         conn.request("POST", "/v1/chat/completions", body=preview["body"].encode("utf-8"),
                      headers={"Content-Type": "application/json", "Accept": "application/json"})
         with conn.getresponse() as response:
@@ -640,6 +650,8 @@ def _review_model_transport(config, request, expected_digest):
     except (OSError, http.client.HTTPException):
         raise ReviewPreviewError("REVIEW_MODEL_UNAVAILABLE", "本地模型请求失败或超时") from None
     finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_alarm)
         conn.close()
     try:
         result = json.loads(raw.decode("utf-8"))
@@ -656,11 +668,23 @@ def _review_model_transport(config, request, expected_digest):
                 len(candidate["proposal"].encode("utf-16-le")) // 2 > 3000 or
                 type(candidate["needsConfirmation"]) is not bool):
             raise ValueError("candidate")
-    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError):
         raise ReviewPreviewError("REVIEW_MODEL_RESPONSE_INVALID", "模型建议格式无效") from None
     return {"proposal": candidate["proposal"],
             "needsConfirmation": candidate["needsConfirmation"] or not request["annotation"]["expected"].strip(),
             "sourceHash": preview["sourceHash"], "requestDigest": expected_digest}
+
+
+def review_model_send(config, request):
+    # The registered extension enforces the one-use, document-bound user click.
+    # This local opt-in is not a user gesture, and a digest is not authorization.
+    if config.get("enableLocalReviewModelSend") is not True:
+        raise ReviewPreviewError("REVIEW_MODEL_SEND_DISABLED", "本机模型发送默认关闭")
+    if set(request) != {"op", "annotation", "sourceHash", "requestDigest"}:
+        raise ReviewPreviewError("REVIEW_MODEL_INPUT_INVALID", "模型发送字段无效")
+    prepared = {"op": "review-model-prepare", "annotation": request["annotation"],
+                "sourceHash": request["sourceHash"]}
+    return {"ok": True, **_review_model_transport(config.get("reviewModel"), prepared, request["requestDigest"])}
 
 
 class Host:
@@ -684,7 +708,12 @@ class Host:
             if not isinstance(request, dict):
                 raise ValueError("Native Messaging 请求必须为 JSON 对象")
             if request.get("op") in ("review-model-info", "review-model-prepare"):
-                return review_model_preflight(self.project_config.get("reviewModel"), request)
+                result = review_model_preflight(self.project_config.get("reviewModel"), request)
+                if request["op"] == "review-model-prepare" and result["status"] == "configured_unverified":
+                    result["sendEnabled"] = self.project_config.get("enableLocalReviewModelSend") is True
+                return result
+            if request.get("op") == "review-model-send":
+                return review_model_send(self.project_config, request)
             if request.get("op") == "info":
                 return {"ok": True, "defaultThread": self.default_thread, "capabilities": {
                     "taskContracts": [1, 2], "reviewTaskValidation": "structure_and_evidence",

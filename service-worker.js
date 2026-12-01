@@ -78,7 +78,7 @@ async function openModelPreview(data, signal) {
   if (modelPreviewTickets.size >= 8) throw Error('预览窗口过多，请稍后重试');
   const token = crypto.randomUUID();
   const ticket = {data:{expected:data.expected,itemId:data.itemId,expectedSourceHash:data.expectedSourceHash},
-    expires:now+120000,tabId:null};
+    expires:now+120000,tabId:null,phase:'open'};
   modelPreviewTickets.set(token,ticket);
   const discard = () => modelPreviewTickets.delete(token);
   signal.addEventListener('abort',discard,{once:true});
@@ -93,16 +93,43 @@ async function openModelPreview(data, signal) {
     throw error;
   } finally { signal.removeEventListener('abort',discard); }
 }
-async function readModelPreview(message, sender) {
-  const token = message.token;
-  const ticket = modelPreviewTickets.get(token);
+function modelPreviewTicket(message, sender, phase) {
+  const token = message.token, ticket = modelPreviewTickets.get(token);
   if (sender.id !== chrome.runtime.id || sender.frameId !== 0 ||
       typeof token !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(token) ||
       sender.url !== modelPreviewPage()+'#'+token || !ticket ||
-      ticket.tabId !== sender.tab?.id || ticket.expires <= Date.now())
+      ticket.phase !== phase || ticket.tabId !== sender.tab?.id || ticket.expires <= Date.now())
     throw Error('预览凭据无效或已过期，请从批注编辑器重新打开');
-  modelPreviewTickets.delete(token); // One use; even failed requests require reopening.
-  return reviewLocalPreview(ticket.data,new AbortController().signal,'prepare');
+  return ticket;
+}
+async function readModelPreview(message, sender) {
+  const token = message.token, ticket = modelPreviewTicket(message,sender,'open');
+  ticket.phase = 'preparing';
+  let ready = false;
+  try {
+    const result = await reviewLocalPreview(ticket.data,new AbortController().signal,'prepare');
+    if (modelPreviewTickets.get(token) !== ticket || ticket.expires <= Date.now())
+      throw Error('预览凭据无效或已过期，请从批注编辑器重新打开');
+    if (result.sendEnabled === true && typeof sender.documentId === 'string' && sender.documentId) {
+      ticket.phase = 'ready';
+      ticket.documentId = sender.documentId;
+      ticket.requestDigest = result.requestDigest;
+      ready = true;
+    }
+    return {...result,sendEnabled:ready};
+  } finally {
+    if (!ready && modelPreviewTickets.get(token) === ticket) modelPreviewTickets.delete(token);
+  }
+}
+async function sendModelPreviewOnce(message, sender) {
+  const ticket = modelPreviewTicket(message,sender,'ready');
+  if (sender.documentId !== ticket.documentId || message.requestDigest !== ticket.requestDigest ||
+      Object.keys(message).length !== 4 ||
+      !['channel','op','token','requestDigest'].every(k=>Object.hasOwn(message,k)))
+    throw Error('发送确认与当前预览不一致，请重新打开');
+  // Consume synchronously before any async check or transport; no automatic retry.
+  modelPreviewTickets.delete(message.token);
+  return reviewLocalPreview(ticket.data,new AbortController().signal,'send',ticket.requestDigest);
 }
 async function prepareModelPreview(item, sourceHash) {
   const annotation = Object.fromEntries(['text','observed','expected','reproduction'].map(key=>[key,item[key]??'']));
@@ -137,11 +164,28 @@ async function prepareModelPreview(item, sourceHash) {
   const digest=await sha256Text(JSON.stringify({body:result.body,endpoint:result.endpoint,sourceHash,timeoutMs:result.timeoutMs}));
   if (digest!==result.requestDigest) throw invalid();
   return {status:result.status,networkEnabled:false,endpoint:result.endpoint,model:result.model,
-    timeoutMs:result.timeoutMs,maxOutputTokens:result.maxOutputTokens,body:result.body};
+    timeoutMs:result.timeoutMs,maxOutputTokens:result.maxOutputTokens,body:result.body,
+    requestDigest:result.requestDigest,sendEnabled:result.sendEnabled===true};
+}
+async function sendModelPreview(item, sourceHash, requestDigest) {
+  const annotation = Object.fromEntries(['text','observed','expected','reproduction'].map(key=>[key,item[key]??'']));
+  if (typeof requestDigest !== 'string' || !/^[a-f0-9]{64}$/.test(requestDigest) ||
+      Object.values(annotation).some(v=>typeof v!=='string'||v.length>4000) || !annotation.text.trim())
+    throw Error('模型发送来源无效');
+  let result;
+  try { result = await nativeCodex({op:'review-model-send',annotation,sourceHash,requestDigest}); }
+  catch (_) { throw Error('模型发送未取得有效结果，请核对本机服务，不自动重试'); }
+  if (result?.ok!==true || Object.keys(result).length!==5 ||
+      !['ok','proposal','needsConfirmation','sourceHash','requestDigest'].every(k=>Object.hasOwn(result,k)) ||
+      result.sourceHash!==sourceHash || result.requestDigest!==requestDigest ||
+      typeof result.proposal!=='string' || !result.proposal.trim() || result.proposal.length>3000 ||
+      typeof result.needsConfirmation!=='boolean')
+    throw Error('模型建议回执无效，请核对本机服务，不自动重试');
+  return {proposal:result.proposal,needsConfirmation:result.needsConfirmation||!annotation.expected.trim()};
 }
 
-// Preview only: no external model, network, or write to decision history.
-async function reviewLocalPreview(data, signal, mode = 'local') {
+// Source checks before and after preview/send; no write to decision history.
+async function reviewLocalPreview(data, signal, mode = 'local', requestDigest = null) {
   const lib = await ensureLibrary();
   if (await snapshot() !== data.expected) throw conflict();
   if (!Number.isSafeInteger(data.itemId) || data.itemId < 1) throw Error('批注编号无效');
@@ -156,8 +200,10 @@ async function reviewLocalPreview(data, signal, mode = 'local') {
     throw error;
   }
   if (signal.aborted) throw reviewPreviewCancelled();
+  if (mode === 'send' && await snapshot() !== data.expected) throw conflict();
   const candidate = mode === 'check' ? {...await reviewModelAvailability(),sourceHash} :
     mode === 'open' ? {sourceHash} : mode === 'prepare' ? await prepareModelPreview(item,sourceHash) :
+    mode === 'send' ? await sendModelPreview(item,sourceHash,requestDigest) :
     await globalThis.KPReviewProvider.requestLocal({annotation:item,sourceHash,signal});
   if (signal.aborted) throw reviewPreviewCancelled();
   // The preview runs outside the storage queue. Verify both batch and actual
@@ -539,6 +585,7 @@ async function projectRPC(op,data) {
 }
 async function handle(message, sender) {
   if (message.op === 'review-model-preview-read') return readModelPreview(message,sender);
+  if (message.op === 'review-model-preview-send') return sendModelPreviewOnce(message,sender);
   if (sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0 || !/^(https?|file):/.test(sender.url || '')) throw Error('批注消息来源无效');
   switch (message.op) {
     case 'load': return serial(libraryLoad);

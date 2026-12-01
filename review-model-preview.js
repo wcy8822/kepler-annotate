@@ -1,5 +1,7 @@
 'use strict';
 const button=document.getElementById('prepare'), status=document.getElementById('status');
+const send=document.getElementById('send');
+let requestDigest=null;
 button.addEventListener('click',async event=>{
   if (!event.isTrusted || button.disabled) return;
   button.disabled=true;
@@ -16,6 +18,35 @@ button.addEventListener('click',async event=>{
       timeoutMs:value.timeoutMs,maxOutputTokens:value.maxOutputTokens},null,2);
     document.getElementById('body').textContent=value.body;
     document.getElementById('result').hidden=false;
-    status.textContent='仅供核对；未发送模型请求、未授权、未保存批准。来源或配置可能变化，重新打开可重新预览。';
+    if (value.sendEnabled===true && typeof value.requestDigest==='string' && /^[a-f0-9]{64}$/.test(value.requestDigest)) {
+      requestDigest=value.requestDigest;
+      document.getElementById('send-controls').hidden=false;
+      send.disabled=false;
+      status.textContent='请核对正文和目的地。尚未发送模型请求。';
+    } else {
+      status.textContent='仅供核对；本机未开放发送，未调用模型、未保存批准。';
+    }
   } catch(error) {status.textContent=error.message+'。未调用模型。';}
+});
+
+send.addEventListener('click',async event=>{
+  if (!event.isTrusted || send.disabled || !requestDigest) return;
+  send.disabled=true;
+  const digest=requestDigest;
+  requestDigest=null;
+  status.textContent='正在请求本机模型，不会自动重试…';
+  try {
+    const reply=await chrome.runtime.sendMessage({channel:'kepler-annotate-v1',
+      op:'review-model-preview-send',token:location.hash.slice(1),requestDigest:digest});
+    if (reply?.ok!==true) throw Error(reply?.error||'未取得有效建议');
+    const value=reply.value;
+    if (typeof value?.proposal!=='string'||typeof value.needsConfirmation!=='boolean')
+      throw Error('模型建议回执无效');
+    document.getElementById('proposal').textContent=value.proposal;
+    document.getElementById('confirmation').textContent=value.needsConfirmation?'仍需确认预期或细节。':'仅供人工审阅。';
+    document.getElementById('send-result').hidden=false;
+    status.textContent='已收到只读建议。未修改批注、未采纳、未批准开发任务。';
+  } catch(error) {
+    status.textContent=error.message+'。请求可能已经发送，请先核对本机服务；不会自动重试。';
+  }
 });
