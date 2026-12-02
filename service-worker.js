@@ -71,14 +71,16 @@ async function reviewModelAvailability() {
 // configuration is put in a tab URL or returned to the inspected web page.
 const modelPreviewTickets = new Map();
 const modelPreviewPage = () => chrome.runtime.getURL('review-model-preview.html');
-async function openModelPreview(data, signal) {
+async function openModelPreview(data, signal, sender) {
   const now = Date.now();
+  // Only the originating top-level extension content-script document can collect a result.
+  const owner = typeof sender.documentId === 'string' && sender.documentId ? reviewPreviewOwner(sender) : null;
   for (const [token, ticket] of modelPreviewTickets)
-    if (ticket.expires <= now) modelPreviewTickets.delete(token);
+    if (ticket.expires <= now || (owner && ticket.owner === owner)) modelPreviewTickets.delete(token);
   if (modelPreviewTickets.size >= 8) throw Error('预览窗口过多，请稍后重试');
   const token = crypto.randomUUID();
   const ticket = {data:{expected:data.expected,itemId:data.itemId,expectedSourceHash:data.expectedSourceHash},
-    expires:now+120000,tabId:null,phase:'open'};
+    expires:now+120000,tabId:null,phase:'open',owner};
   modelPreviewTickets.set(token,ticket);
   const discard = () => modelPreviewTickets.delete(token);
   signal.addEventListener('abort',discard,{once:true});
@@ -127,9 +129,39 @@ async function sendModelPreviewOnce(message, sender) {
       Object.keys(message).length !== 4 ||
       !['channel','op','token','requestDigest'].every(k=>Object.hasOwn(message,k)))
     throw Error('发送确认与当前预览不一致，请重新打开');
-  // Consume synchronously before any async check or transport; no automatic retry.
-  modelPreviewTickets.delete(message.token);
-  return reviewLocalPreview(ticket.data,new AbortController().signal,'send',ticket.requestDigest);
+  // Consume the send phase synchronously. Completed tickets are receive-only.
+  ticket.phase = 'sending';
+  try {
+    const result = await reviewLocalPreview(ticket.data,new AbortController().signal,'send',ticket.requestDigest);
+    if (modelPreviewTickets.get(message.token) === ticket && ticket.owner && ticket.expires > Date.now()) {
+      ticket.phase = 'complete';
+      ticket.candidate = result;
+      ticket.expires = Date.now()+120000;
+    } else if (modelPreviewTickets.get(message.token) === ticket) {
+      modelPreviewTickets.delete(message.token);
+    }
+    return result;
+  } catch (error) {
+    if (modelPreviewTickets.get(message.token) === ticket) modelPreviewTickets.delete(message.token);
+    throw error;
+  }
+}
+async function receiveModelPreview(data, sender, signal) {
+  if (typeof sender.documentId !== 'string' || !sender.documentId)
+    throw Error('原编辑器文档已失效，请重新预览');
+  const owner = reviewPreviewOwner(sender);
+  const entry = [...modelPreviewTickets].find(([, ticket]) =>
+    ticket.owner === owner && ticket.phase === 'complete' &&
+    ticket.expires > Date.now() && ticket.data.expected === data.expected &&
+    ticket.data.itemId === data.itemId && ticket.data.expectedSourceHash === data.expectedSourceHash);
+  if (!entry) throw Error('没有当前批注可领取的模型建议，请先完成独立预览');
+  const [token, ticket] = entry;
+  // One-time receipt. Revalidate saved batch and actual evidence without invoking a model.
+  modelPreviewTickets.delete(token);
+  const source = await reviewLocalPreview(ticket.data,signal,'open');
+  if (signal.aborted) throw reviewPreviewCancelled();
+  return {origin:'local-model',readOnly:true,sourceHash:source.sourceHash,
+    proposal:ticket.candidate.proposal,needsConfirmation:ticket.candidate.needsConfirmation};
 }
 async function prepareModelPreview(item, sourceHash) {
   const annotation = Object.fromEntries(['text','observed','expected','reproduction'].map(key=>[key,item[key]??'']));
@@ -243,8 +275,9 @@ async function startReviewPreview(data, sender, mode = 'local') {
   const ticket = {requestId, controller:new AbortController()};
   reviewPreviewRequests.set(owner,ticket);
   try {
+    if (mode === 'receive') return await receiveModelPreview(data,sender,ticket.controller.signal);
     const result = await reviewLocalPreview(data,ticket.controller.signal,mode);
-    if (mode === 'open') return {...await openModelPreview(data,ticket.controller.signal),sourceHash:result.sourceHash};
+    if (mode === 'open') return {...await openModelPreview(data,ticket.controller.signal,sender),sourceHash:result.sourceHash};
     return result;
   } finally {
     if (reviewPreviewRequests.get(owner) === ticket) reviewPreviewRequests.delete(owner);
@@ -597,6 +630,7 @@ async function handle(message, sender) {
     case 'review-local-preview': return startReviewPreview(message, sender);
     case 'review-model-check': return startReviewPreview(message, sender, 'check');
     case 'review-model-preview-open': return startReviewPreview(message, sender, 'open');
+    case 'review-model-preview-receive': return startReviewPreview(message, sender, 'receive');
     case 'review-local-preview-cancel': return cancelReviewPreview(message, sender);
     case 'review-decision-status': return serial(()=>reviewDecision(message,false));
     case 'review-decision-record': return serial(()=>reviewDecision(message,true));

@@ -45,7 +45,7 @@ send.addEventListener('click',async event=>{
     document.getElementById('proposal').textContent=value.proposal;
     document.getElementById('confirmation').textContent=value.needsConfirmation?'仍需确认预期或细节。':'仅供人工审阅。';
     document.getElementById('send-result').hidden=false;
-    status.textContent='已收到只读建议。未修改批注、未采纳、未批准开发任务。';
+    status.textContent='已收到只读建议。两分钟内回到原批注编辑器，主动点击「领取模型建议」（已有草稿须先自行清空）。网页可能读取编辑器文字；未修改批注、未采纳、未批准开发任务。';
   } catch(error) {
     status.textContent=error.message+'。请求可能已经发送，请先核对本机服务；不会自动重试。';
   }

@@ -233,6 +233,24 @@ async function save(page,text){const ui=page.locator('#kp-annotate-host');await 
      assert.deepEqual(Object.keys(sends[0]).sort(),['annotation','op','requestDigest','sourceHash']);
      assert.equal(await ui.locator('[name=review-proposal]').inputValue(),'人工建议保持原样');
      assert.equal(await worker.evaluate(async()=>(await chrome.storage.local.get('kp-annotate-review-decisions-v1'))['kp-annotate-review-decisions-v1']),undefined);
+     await page.bringToFront();
+     const receive=ui.locator('[data-action=review-model-preview-receive]');
+     await receive.click();
+     await ui.locator('.ka-review-state').filter({hasText:'已有建议草稿'}).waitFor();
+     assert.equal(await ui.locator('[name=review-proposal]').inputValue(),'人工建议保持原样');
+     await ui.locator('[name=review-proposal]').fill('');
+     await receive.evaluate(el=>el.click());
+     assert.equal(await ui.locator('[name=review-proposal]').inputValue(),'');
+     await receive.click();
+     await ui.locator('.ka-review-state').filter({hasText:'已领取模型建议'}).waitFor();
+     assert.equal(await ui.locator('[name=review-proposal]').inputValue(),'合成模型建议');
+     assert.equal(await ui.locator('[name=text]').inputValue(),'请将标题改为新文案');
+     assert.equal(await worker.evaluate(()=>__previewSends.length),1);
+     assert.equal(await worker.evaluate(async()=>(await chrome.storage.local.get('kp-annotate-review-decisions-v1'))['kp-annotate-review-decisions-v1']),undefined);
+     await ui.locator('[name=review-proposal]').fill('');
+     await receive.click();
+     await ui.locator('.ka-review-state').filter({hasText:'没有当前批注可领取'}).waitFor();
+     assert.equal(await ui.locator('[name=review-proposal]').inputValue(),'');
    } finally {
      if(preview)await preview.close();
      await worker.evaluate(()=>{chrome.runtime.sendNativeMessage=__previewOriginalSend;delete globalThis.__previewOriginalSend;delete globalThis.__previewCalls;delete globalThis.__previewSends;delete globalThis.__previewAllowSend;});
