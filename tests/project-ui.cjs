@@ -205,6 +205,14 @@ async function save(page,text){const ui=page.locator('#kp-annotate-host');await 
      await preview.locator('#result').waitFor({state:'visible'});
      assert.match(await preview.locator('#config').textContent(),/fixture-model/);
      assert.match(await preview.locator('#body').textContent(),/请将标题改为新文案/);
+     await preview.locator('#evidence').waitFor({state:'visible'});
+     const expectedShot=await worker.evaluate(()=>{const p=projectPayloads.findLast(p=>p.batch.annotations.length);return p.assets[p.batch.annotations[0].shot];});
+     const localShot=preview.locator('#evidence-images img');
+     assert.equal(await localShot.count(),1);
+     assert.equal(await localShot.getAttribute('src'),expectedShot);
+     await assertEventually(()=>localShot.evaluate(img=>img.complete&&img.naturalWidth>0));
+     assert.match(await preview.locator('#evidence-status').textContent(),/不随文字请求发送/);
+     assert.equal((await preview.locator('#body').textContent()).includes('data:image/'),false);
      const calls=await worker.evaluate(()=>__previewCalls);
      assert.equal(calls.length,1);
      assert.deepEqual(Object.keys(calls[0].annotation).sort(),['expected','observed','reproduction','text']);

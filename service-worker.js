@@ -4,7 +4,20 @@ const KEY = ['kp', 'annotate', 'batch', 'v1'].join('-');
 const LIBRARY = 'kp-annotate-library-v1';
 const PROJECT_SYNC = 'kp-annotate-project-sync-v1';
 const REVIEW_DECISIONS = 'kp-annotate-review-decisions-v1';
-async function reviewImageHashes(batchId, item) {
+// Local-only preview budget: never put image data in the Native model request.
+const REVIEW_IMAGE_PREVIEW_LIMIT = 4 * 1024 * 1024;
+function collectReviewImagePreview(preview, path, dataURL, sha256) {
+  if (preview.status !== 'ready') return;
+  if (preview.images.length >= 20 || preview.encodedChars + dataURL.length > REVIEW_IMAGE_PREVIEW_LIMIT ||
+      !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(dataURL)) {
+    preview.status = 'unavailable';
+    preview.images = [];
+    return;
+  }
+  preview.encodedChars += dataURL.length;
+  preview.images.push({path, sha256, dataURL});
+}
+async function reviewImageHashes(batchId, item, preview = null) {
   const paths = [item.shot, ...(item.refs || [])].filter(Boolean);
   const hashes = {};
   for (const path of paths) {
@@ -18,6 +31,7 @@ async function reviewImageHashes(batchId, item) {
     if (!response.ok) throw Error('评审图片解码失败');
     const digest = await crypto.subtle.digest('SHA-256', await response.arrayBuffer());
     hashes[path] = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+    if (preview) collectReviewImagePreview(preview, path, dataURL, hashes[path]);
   }
   return hashes;
 }
@@ -241,7 +255,10 @@ async function reviewLocalPreview(data, signal, mode = 'local', requestDigest = 
   // The preview runs outside the storage queue. Verify both batch and actual
   // image bytes again after any asynchronous provider response.
   if (await snapshot() !== data.expected) throw conflict();
-  const currentHashes = await reviewImageHashes(batch.batchId, item);
+  // Only the authenticated independent preview page reaches prepare mode.
+  // Capture the very same bytes used in the second source check, not a third read.
+  const evidence = mode === 'prepare' ? {status:'ready',images:[],encodedChars:0} : null;
+  const currentHashes = await reviewImageHashes(batch.batchId, item, evidence);
   if (await globalThis.KPReviewSource.sourceHash(item, currentHashes) !== sourceHash) {
     const error = Error('建议等待期间实际图片已变化，请重新打开批注');
     error.code = 'KP_REVIEW_SOURCE_CONFLICT';
@@ -249,7 +266,7 @@ async function reviewLocalPreview(data, signal, mode = 'local', requestDigest = 
   }
   if (await snapshot() !== data.expected) throw conflict();
   if (signal.aborted) throw reviewPreviewCancelled();
-  return candidate;
+  return evidence ? {...candidate,evidencePreview:{status:evidence.status,images:evidence.images}} : candidate;
 }
 
 

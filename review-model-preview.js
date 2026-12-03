@@ -2,6 +2,30 @@
 const button=document.getElementById('prepare'), status=document.getElementById('status');
 const send=document.getElementById('send');
 let requestDigest=null;
+// Data URLs originate in the verified local IndexedDB read; never fetch remote images.
+function renderEvidencePreview(value) {
+  const panel=document.getElementById('evidence'), label=document.getElementById('evidence-status');
+  const images=document.getElementById('evidence-images');
+  images.replaceChildren();
+  panel.hidden=false;
+  if (value?.status!=='ready'||!Array.isArray(value.images)||value.images.length>20||
+      value.images.some(image=>typeof image?.path!=='string'||! /^(?:shots|refs)\//.test(image.path)||
+        typeof image.sha256!=='string'||! /^[a-f0-9]{64}$/.test(image.sha256)||
+        typeof image.dataURL!=='string'||image.dataURL.length>4*1024*1024||
+        !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(image.dataURL))||
+      value.images.reduce((size,image)=>size+image.dataURL.length,0)>4*1024*1024) {
+    label.textContent='图片无法在本页完整预览（可能超过本机预览限制），文字请求仍不包含图片。';return;
+  }
+  label.textContent=value.images.length?'以下为已保存的原始截图及参考图，仅在本扩展页展示，不随文字请求发送。':'当前批注没有已保存的图片。';
+  for (const image of value.images) {
+    const figure=document.createElement('figure'), picture=document.createElement('img'), caption=document.createElement('figcaption');
+    picture.alt=image.path.startsWith('shots/')?'原始截图':'参考图';
+    picture.referrerPolicy='no-referrer';
+    picture.src=image.dataURL;
+    caption.textContent=picture.alt+' · '+image.path;
+    figure.append(picture,caption);images.append(figure);
+  }
+}
 button.addEventListener('click',async event=>{
   if (!event.isTrusted || button.disabled) return;
   button.disabled=true;
@@ -12,6 +36,7 @@ button.addEventListener('click',async event=>{
     if (reply?.ok!==true) throw Error(reply?.error||'预览不可用，请重新打开');
     const value=reply.value;
     if (value?.networkEnabled!==false) throw Error('预览回执无效');
+    renderEvidencePreview(value.evidencePreview);
     if (value.status==='disabled') {status.textContent='尚未配置本地模型。未调用模型。';return;}
     if (value.status!=='configured_unverified'||typeof value.body!=='string') throw Error('预览回执无效');
     document.getElementById('config').textContent=JSON.stringify({endpoint:value.endpoint,model:value.model,
