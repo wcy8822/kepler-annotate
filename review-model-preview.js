@@ -2,11 +2,44 @@
 const button=document.getElementById('prepare'), status=document.getElementById('status');
 const send=document.getElementById('send');
 let requestDigest=null;
+const visionButton=document.getElementById('vision-draft');
+const visionStatus=document.getElementById('vision-draft-status');
+const visionResult=document.getElementById('vision-draft-result');
+let evidenceChoices=[], visionBusy=false;
+function selectedImages() {
+  return evidenceChoices.filter(choice=>choice.input.checked).map(choice=>choice.identity);
+}
+function updateVisionSelection(clear=true) {
+  const selected=selectedImages();
+  if (clear) {visionResult.hidden=true;visionResult.textContent='';visionStatus.textContent='';}
+  for (const choice of evidenceChoices) choice.input.disabled=!requestDigest||visionBusy;
+  visionButton.disabled=!requestDigest||visionBusy||!selected.length;
+  send.disabled=!requestDigest||visionBusy||selected.length>0;
+}
+visionButton.addEventListener('click',async event=>{
+  if (!event.isTrusted||visionButton.disabled||!requestDigest||visionBusy) return;
+  const selected=selectedImages();
+  visionBusy=true;updateVisionSelection();
+  visionStatus.textContent='正在重新核对实际图片…';
+  try {
+    const reply=await chrome.runtime.sendMessage({channel:'kepler-annotate-v1',
+      op:'review-model-vision-draft',token:location.hash.slice(1),requestDigest,selected});
+    const draft=reply?.value;
+    if (reply?.ok!==true||draft?.networkEnabled!==false||
+        typeof draft.draftDigest!=='string'||! /^[a-f0-9]{64}$/.test(draft.draftDigest)||
+        JSON.stringify(draft.images)!==JSON.stringify(selected))
+      throw Error(reply?.error||'图片核对回执无效');
+    visionResult.textContent=JSON.stringify(draft,null,2);visionResult.hidden=false;
+    visionStatus.textContent='已核对 '+selected.length+' 张图片，仅为本机清单，未发送图片或模型请求。';
+  } catch(error) {visionStatus.textContent=error.message+'。未发送图片。';}
+  finally {visionBusy=false;updateVisionSelection(false);}
+});
 // Data URLs originate in the verified local IndexedDB read; never fetch remote images.
 function renderEvidencePreview(value) {
   const panel=document.getElementById('evidence'), label=document.getElementById('evidence-status');
   const images=document.getElementById('evidence-images');
   images.replaceChildren();
+  evidenceChoices=[];
   panel.hidden=false;
   if (value?.status!=='ready'||!Array.isArray(value.images)||value.images.length>20||
       value.images.some(image=>typeof image?.path!=='string'||! /^(?:shots|refs)\//.test(image.path)||
@@ -23,7 +56,12 @@ function renderEvidencePreview(value) {
     picture.referrerPolicy='no-referrer';
     picture.src=image.dataURL;
     caption.textContent=picture.alt+' · '+image.path;
-    figure.append(picture,caption);images.append(figure);
+    const label=document.createElement('label'), input=document.createElement('input');
+    input.type='checkbox';input.disabled=true;input.className='vision-choice';input.hidden=true;
+    label.hidden=true;label.append(input,document.createTextNode(' 选择此图片用于本机核对'));
+    input.addEventListener('change',()=>updateVisionSelection());
+    evidenceChoices.push({input,label,identity:{path:image.path,sha256:image.sha256}});
+    figure.append(picture,caption,label);images.append(figure);
   }
 }
 button.addEventListener('click',async event=>{
@@ -46,7 +84,11 @@ button.addEventListener('click',async event=>{
     if (value.sendEnabled===true && typeof value.requestDigest==='string' && /^[a-f0-9]{64}$/.test(value.requestDigest)) {
       requestDigest=value.requestDigest;
       document.getElementById('send-controls').hidden=false;
-      send.disabled=false;
+      if (evidenceChoices.length) {
+        document.getElementById('vision-draft-controls').hidden=false;
+        for(const choice of evidenceChoices) {choice.input.hidden=false;choice.label.hidden=false;}
+      }
+      updateVisionSelection();
       status.textContent='请核对正文和目的地。尚未发送模型请求。';
     } else {
       status.textContent='仅供核对；本机未开放发送，未调用模型、未保存批准。';
@@ -55,10 +97,11 @@ button.addEventListener('click',async event=>{
 });
 
 send.addEventListener('click',async event=>{
-  if (!event.isTrusted || send.disabled || !requestDigest) return;
+  if (!event.isTrusted || send.disabled || !requestDigest || visionBusy || selectedImages().length) return;
   send.disabled=true;
   const digest=requestDigest;
   requestDigest=null;
+  updateVisionSelection();
   status.textContent='正在请求本机模型，不会自动重试…';
   try {
     const reply=await chrome.runtime.sendMessage({channel:'kepler-annotate-v1',

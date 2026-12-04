@@ -137,6 +137,34 @@ async function readModelPreview(message, sender) {
     if (!ready && modelPreviewTickets.get(token) === ticket) modelPreviewTickets.delete(token);
   }
 }
+// Local-only candidate: bind an explicit subset to the same freshly verified evidence.
+async function buildVisionDraft(evidence, selected, sourceHash, requestDigest) {
+  const invalid = () => Error('图片选择与当前证据不一致，请重新核对');
+  if (evidence?.status !== 'ready' || !Array.isArray(evidence.images) ||
+      !Array.isArray(selected) || !selected.length || selected.length > 20 ||
+      selected.some(v => !v || typeof v !== 'object' || Array.isArray(v) ||
+        Object.keys(v).length !== 2 || typeof v.path !== 'string' ||
+        typeof v.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(v.sha256)) ||
+      new Set(selected.map(v => v.path)).size !== selected.length) throw invalid();
+  const images = evidence.images.filter(image => selected.some(v => v.path === image.path && v.sha256 === image.sha256))
+    .map(({path,sha256}) => ({path,sha256}));
+  if (images.length !== selected.length) throw invalid();
+  const draftDigest = await sha256Text(JSON.stringify({sourceHash,requestDigest,images}));
+  return {images,draftDigest,networkEnabled:false};
+}
+async function readVisionDraft(message,sender) {
+  const ticket = modelPreviewTicket(message,sender,'ready');
+  if (sender.documentId !== ticket.documentId || message.requestDigest !== ticket.requestDigest ||
+      Object.keys(message).length !== 5 ||
+      !['channel','op','token','requestDigest','selected'].every(k=>Object.hasOwn(message,k)))
+    throw Error('图片核对与当前预览不一致，请重新打开');
+  const verified = await reviewLocalPreview(ticket.data,new AbortController().signal,'evidence');
+  const draft = await buildVisionDraft(verified.evidencePreview,message.selected,verified.sourceHash,ticket.requestDigest);
+  if (modelPreviewTickets.get(message.token) !== ticket || ticket.phase !== 'ready' || ticket.expires <= Date.now())
+    throw Error('预览凭据无效或已过期，请从批注编辑器重新打开');
+  return draft;
+}
+
 async function sendModelPreviewOnce(message, sender) {
   const ticket = modelPreviewTicket(message,sender,'ready');
   if (sender.documentId !== ticket.documentId || message.requestDigest !== ticket.requestDigest ||
@@ -248,7 +276,7 @@ async function reviewLocalPreview(data, signal, mode = 'local', requestDigest = 
   if (signal.aborted) throw reviewPreviewCancelled();
   if (mode === 'send' && await snapshot() !== data.expected) throw conflict();
   const candidate = mode === 'check' ? {...await reviewModelAvailability(),sourceHash} :
-    mode === 'open' ? {sourceHash} : mode === 'prepare' ? await prepareModelPreview(item,sourceHash) :
+    (mode === 'open' || mode === 'evidence') ? {sourceHash} : mode === 'prepare' ? await prepareModelPreview(item,sourceHash) :
     mode === 'send' ? await sendModelPreview(item,sourceHash,requestDigest) :
     await globalThis.KPReviewProvider.requestLocal({annotation:item,sourceHash,signal});
   if (signal.aborted) throw reviewPreviewCancelled();
@@ -257,7 +285,7 @@ async function reviewLocalPreview(data, signal, mode = 'local', requestDigest = 
   if (await snapshot() !== data.expected) throw conflict();
   // Only the authenticated independent preview page reaches prepare mode.
   // Capture the very same bytes used in the second source check, not a third read.
-  const evidence = mode === 'prepare' ? {status:'ready',images:[],encodedChars:0} : null;
+  const evidence = (mode === 'prepare' || mode === 'evidence') ? {status:'ready',images:[],encodedChars:0} : null;
   const currentHashes = await reviewImageHashes(batch.batchId, item, evidence);
   if (await globalThis.KPReviewSource.sourceHash(item, currentHashes) !== sourceHash) {
     const error = Error('建议等待期间实际图片已变化，请重新打开批注');
@@ -636,6 +664,7 @@ async function projectRPC(op,data) {
 async function handle(message, sender) {
   if (message.op === 'review-model-preview-read') return readModelPreview(message,sender);
   if (message.op === 'review-model-preview-send') return sendModelPreviewOnce(message,sender);
+  if (message.op === 'review-model-vision-draft') return readVisionDraft(message,sender);
   if (sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0 || !/^(https?|file):/.test(sender.url || '')) throw Error('批注消息来源无效');
   switch (message.op) {
     case 'load': return serial(libraryLoad);
