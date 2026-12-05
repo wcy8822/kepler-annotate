@@ -12,7 +12,7 @@ import tempfile
 
 
 FILES = (
-    "manifest.json", "service-worker.js", "review-suggestion.js", "review-provider.js", "kp-annotate.js",
+    "manifest.json", "service-worker.js", "review-source.js", "review-suggestion.js", "review-provider.js", "kp-annotate.js",
     "kp-annotate-store.js", "kp-annotate-project.js", "kp-annotate.css",
     "review-model-preview.html", "review-model-preview.js",
     "vendor/jszip.min.js", "vendor/jszip.LICENSE", "INSTALL.html",

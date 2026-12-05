@@ -102,8 +102,11 @@ async function projectDialog() {
 
 async function run() {
   for (const folder of [repo, hostDir, extension, profile]) fs.mkdirSync(folder, {mode: 0o700});
-  const extensionFiles = ['manifest.json', 'service-worker.js', 'kp-annotate-store.js', 'kp-annotate-project.js', 'kp-annotate.js', 'kp-annotate.css'];
-  for (const name of [...extensionFiles, 'native-host.py', 'project_store.py', 'kepler-annotations.py', 'install-native-host.py']) {
+  const extensionFiles = ['manifest.json', 'service-worker.js', 'kp-annotate-store.js', 'kp-annotate-project.js', 'kp-annotate.js', 'kp-annotate.css',
+    'review-source.js', 'review-suggestion.js', 'review-provider.js', 'review-model-preview.html', 'review-model-preview.js'];
+  const hostFiles = ['native-host.py', 'project_store.py', 'kepler-annotations.py', 'install-native-host.py',
+    'review_basis.py', 'review_source.py', 'review_transition.py'];
+  for (const name of [...extensionFiles, ...hostFiles]) {
     report.sourceHashes[name] = hash(path.join(source, name));
     fs.copyFileSync(path.join(source, name), path.join(name.endsWith('.py') ? hostDir : extension, name));
   }
