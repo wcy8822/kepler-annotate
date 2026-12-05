@@ -5,13 +5,21 @@ let requestDigest=null;
 const visionButton=document.getElementById('vision-draft');
 const visionStatus=document.getElementById('vision-draft-status');
 const visionResult=document.getElementById('vision-draft-result');
-let evidenceChoices=[], visionBusy=false;
+const visionWire=document.getElementById('vision-wire');
+const visionWireBody=document.getElementById('vision-wire-body');
+let evidenceChoices=[], visionBusy=false, visionBody=null;
+visionWire.addEventListener('toggle',()=>{
+  visionWireBody.textContent=visionWire.open && !visionWire.hidden ? visionBody||'' : '';
+});
 function selectedImages() {
   return evidenceChoices.filter(choice=>choice.input.checked).map(choice=>choice.identity);
 }
 function updateVisionSelection(clear=true) {
   const selected=selectedImages();
-  if (clear) {visionResult.hidden=true;visionResult.textContent='';visionStatus.textContent='';}
+  if (clear) {
+    visionResult.hidden=true;visionResult.textContent='';visionStatus.textContent='';
+    visionBody=null;visionWire.hidden=true;visionWire.open=false;visionWireBody.textContent='';
+  }
   for (const choice of evidenceChoices) choice.input.disabled=!requestDigest||visionBusy;
   visionButton.disabled=!requestDigest||visionBusy||!selected.length;
   send.disabled=!requestDigest||visionBusy||selected.length>0;
@@ -27,10 +35,15 @@ visionButton.addEventListener('click',async event=>{
     const draft=reply?.value;
     if (reply?.ok!==true||draft?.networkEnabled!==false||
         typeof draft.draftDigest!=='string'||! /^[a-f0-9]{64}$/.test(draft.draftDigest)||
+        typeof draft.visionRequestDigest!=='string'||! /^[a-f0-9]{64}$/.test(draft.visionRequestDigest)||
+        typeof draft.body!=='string'||draft.body.length>4*1024*1024+100000||
         JSON.stringify(draft.images)!==JSON.stringify(selected))
       throw Error(reply?.error||'图片核对回执无效');
-    visionResult.textContent=JSON.stringify(draft,null,2);visionResult.hidden=false;
-    visionStatus.textContent='已核对 '+selected.length+' 张图片，仅为本机清单，未发送图片或模型请求。';
+    const {body,...summary}=draft;
+    visionBody=body;
+    visionResult.textContent=JSON.stringify(summary,null,2);visionResult.hidden=false;
+    visionWire.hidden=false;
+    visionStatus.textContent='已核对 '+selected.length+' 张图片并生成本机多模态请求草稿，未发送图片或模型请求。';
   } catch(error) {visionStatus.textContent=error.message+'。未发送图片。';}
   finally {visionBusy=false;updateVisionSelection(false);}
 });

@@ -245,10 +245,28 @@ async function save(page,text){const ui=page.locator('#kp-annotate-host');await 
      assert.match(visionDraft.images[0].sha256,/^[a-f0-9]{64}$/);
      assert.equal(visionDraft.networkEnabled,false);
      assert.match(visionDraft.draftDigest,/^[a-f0-9]{64}$/);
+     assert.match(visionDraft.visionRequestDigest,/^[a-f0-9]{64}$/);
+     assert.equal(await preview.locator('#vision-wire-body').textContent(),'');
+     await preview.locator('#vision-wire summary').click();
+     await assertEventually(async()=>Boolean(await preview.locator('#vision-wire-body').textContent()));
+     const wire=await preview.locator('#vision-wire-body').textContent();
+     const visionBody=JSON.parse(wire);
+     const original=JSON.parse(await preview.locator('#body').textContent());
+     assert.equal(visionBody.model,original.model);
+     assert.equal(visionBody.max_tokens,original.max_tokens);
+     assert.deepEqual(visionBody.messages[1].content,[{type:'text',text:original.messages[1].content},
+       {type:'image_url',image_url:{url:await preview.locator('#evidence-images img').getAttribute('src')}}]);
+     const crypto=require('node:crypto');
+     assert.equal(visionDraft.visionRequestDigest,crypto.createHash('sha256').update(JSON.stringify({
+       body:wire,draftDigest:visionDraft.draftDigest,endpoint:visionDraft.endpoint,
+       sourceHash:(await worker.evaluate(()=>__previewCalls.at(-1))).sourceHash,timeoutMs:visionDraft.timeoutMs
+     })).digest('hex'));
      assert.deepEqual(await worker.evaluate(()=>__previewSends),[]);
      assert.equal(await worker.evaluate(()=>__previewCalls.length),2);
      await imageChoice.uncheck();
      assert.equal(await preview.locator('#vision-draft-result').isVisible(),false);
+     assert.equal(await preview.locator('#vision-wire').isVisible(),false);
+     assert.equal(await preview.locator('#vision-wire-body').textContent(),'');
      assert.equal(await preview.locator('#send').isDisabled(),false);
      await preview.locator('#send').evaluate(el=>el.click());
      assert.deepEqual(await worker.evaluate(()=>__previewSends),[],'合成点击不得发送');
