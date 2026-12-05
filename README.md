@@ -57,6 +57,12 @@ python3 scripts/update-installed.py --target "$INSTALLED_EXTENSION_ROOT"
 
 源码回退也沿用相同安装目录和备份；请保留备份及 ZIP，避免通过卸载扩展来更新。
 
+### 1.5.0 Beta 1 的评审范围
+
+保存批注后，可在原编辑器生成本地建议，或在独立扩展页核对文字请求。截图可在本机预览，但不会发送给模型；视觉建议和自动执行不在本次范围。已有人工草稿不会被模型建议覆盖，领取建议也不等于采纳。
+
+文字模型发送默认关闭。不配置模型也可以正常批注、保存和导出。启用文字建议需要同版本的本地主机和一个本机兼容服务；正式开启前先用虚构批注验证。[本机文字服务的配置要求](docs/AI-REVIEW-CONTRACT.md)。浏览器更新脚本不会升级主机或重写配置；已配置主机不要直接重装覆盖现用设置。
+
 ## 数据与隐私
 
 批注元数据保存在扩展的 `chrome.storage.local`，图片保存在扩展 IndexedDB；没有内置云上传服务，也没有后台常驻 AI。Manifest V3 服务工作线程负责浏览器事件和本地存取，与持续运行的 AI 代理不同。
@@ -164,6 +170,8 @@ python3 "$SKILL_ROOT/kepler-annotations/scripts/kepler_annotations.py" --help
 ZIP v1 含 `annotations.json`（`schemaVersion: 1`）、`annotations.md`、`ai-tasks.json`、`AI-README.md`，以及被引用的 `shots/`、`refs/` 图片。图片路径相对批次，任务的稳定 `key` 由项目、批次、原条目编号组成；分类、原话和证据必须保留。缺失字段由 `null` 和 `missingInformation` 表示，不补造业务结论。变更契约时须兼顾历史批次、导出、主机、CLI 与 Skill。
 
 ## 开发与检查
+
+AI 评审的路线与状态见 [迭代计划](docs/AI-REVIEW-V1.5.md)，实验性任务格式见 [评审任务契约](docs/AI-REVIEW-CONTRACT.md)。浏览器仍生成 v1 任务；独立页的可选文字请求不代表 v2 任务可执行。
 
 开发需要 Node.js 22 及以上、Python 3 和 Git；CI 使用 Python 3.12。运行已有检查：
 

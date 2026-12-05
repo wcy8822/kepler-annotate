@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,8 +14,9 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "update-installed.py"
 FILES = (
-    "manifest.json", "service-worker.js", "kp-annotate.js",
+    "manifest.json", "service-worker.js", "review-source.js", "review-suggestion.js", "review-provider.js", "kp-annotate.js",
     "kp-annotate-store.js", "kp-annotate-project.js", "kp-annotate.css",
+    "review-model-preview.html", "review-model-preview.js",
     "vendor/jszip.min.js", "vendor/jszip.LICENSE", "INSTALL.html",
 )
 
@@ -91,6 +93,29 @@ class UpdateInstalledTest(unittest.TestCase):
         self.assertEqual((self.target / "kp-annotate.js").stat().st_mode & 0o777, 0o640)
         self.assertIn("Chrome", result.stdout)
         self.assertIn("Reload", result.stdout)
+
+    def test_update_copies_all_real_worker_startup_dependencies(self):
+        checkout = SCRIPT.parents[1]
+        manifest = json.loads((checkout / "manifest.json").read_text())
+        worker = manifest["background"]["service_worker"]
+        worker_source = (checkout / worker).read_text()
+        dependencies = [
+            name
+            for call in re.findall(r"\bimportScripts\s*\(([^)]*)\)", worker_source)
+            for name in re.findall(r"""['"]([^'"]+)['"]""", call)
+        ]
+        self.assertTrue(dependencies, "找不到实际工作线程的启动依赖")
+        for name in (worker, *dependencies):
+            (self.source / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(checkout / name, self.source / name)
+        # Older installed copies predate the review source script.
+        (self.target / "review-source.js").unlink(missing_ok=True)
+        receipt, _ = self.receipt(self.run_update())
+        for name in (worker, *dependencies):
+            with self.subTest(name=name):
+                self.assertIn(name, receipt["changed"], f"原位更新白名单缺少启动依赖：{name}")
+                self.assertEqual((self.target / name).read_bytes(), (checkout / name).read_bytes())
+        self.assertFalse(receipt["files"]["review-source.js"]["existed"])
 
     def test_target_argument_is_required(self):
         result = subprocess.run([sys.executable, "-B", str(self.script)], capture_output=True, text=True)

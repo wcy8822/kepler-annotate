@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kepler Annotate · 模型请求预览</title>
+<style>
+body{font:16px/1.6 system-ui,sans-serif;max-width:760px;margin:48px auto;padding:0 24px;color:#181818;background:#fff}h1{font-size:24px}h2{font-size:18px}button{font:inherit;padding:8px 16px;border:1px solid #aaa;border-radius:8px;background:#fff;color:inherit;cursor:pointer}button:disabled{opacity:.5;cursor:default}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f5f5;padding:16px;border-radius:8px;font:14px/1.6 monospace;user-select:text}p{color:#555}figure{margin:12px 0;padding:12px;border:1px solid #ddd;border-radius:8px}figure img{display:block;max-width:100%;max-height:420px;object-fit:contain}figcaption{font-size:14px;overflow-wrap:anywhere}
+</style></head>
+<body><main><h1>模型请求预览</h1>
+<p>独立扩展页面。点击生成预览后，仅向本机 Native 主机提交已保存批注的四个文字字段以构造请求，不向模型发送。截图、网页地址及元素信息不包含在请求中。</p>
+<button id="prepare" type="button">生成只读预览</button>
+<p id="status" role="status">尚未生成预览。模型发送默认关闭。</p>
+<section id="evidence" hidden><h2>本机图片核对（不会发送）</h2><p id="evidence-status"></p><div id="evidence-images"></div><div id="vision-draft-controls" hidden><p>可选择准备核对的图片，默认不选。此处仅生成本机多模态请求草稿与摘要，不发送图片、不授权模型或开发执行。取消全部选择后才能发送纯文字请求。</p><button id="vision-draft" type="button" disabled>核对所选图片（不发送）</button><p id="vision-draft-status" role="status"></p><pre id="vision-draft-result" hidden></pre><details id="vision-wire" hidden><summary>展开确切多模态 JSON（含图片编码，仅本机）</summary><pre id="vision-wire-body"></pre></details></div></section>
+<section id="result" hidden><h2>拟发送目的地与限制</h2><pre id="config"></pre><h2>确切请求正文（JSON）</h2><pre id="body"></pre>
+<div id="send-controls" hidden><p>仅在本机已显式开启模型发送时可用。回环地址不保证模型服务离线；若服务继续转发，数据和费用由该服务处理。请核对以上正文，确认后才发送一次。此操作不是开发任务批准。</p>
+<button id="send" type="button" disabled>确认发送以上文字一次</button></div></section>
+<section id="send-result" hidden><h2>只读模型建议（未采纳）</h2><pre id="proposal"></pre><p id="confirmation"></p></section>
+</main><script src="review-model-preview.js"></script></body></html>
