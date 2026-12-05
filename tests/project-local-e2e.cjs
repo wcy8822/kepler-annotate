@@ -116,7 +116,7 @@ async function run() {
     const send = chrome.runtime.sendNativeMessage.bind(chrome.runtime);
     globalThis.__projectE2ECalls = [];
     chrome.runtime.sendNativeMessage = (host, message, ...rest) => {
-      if (host !== 'com.kepler.annotate' || !['project-info','project-bind','project-sync','project-read'].includes(message.op)) throw Error('E2E permits project RPC only');
+      if (host !== 'com.kepler.annotate' || !['project-info','project-bind','project-sync','project-read','review-model-prepare','review-model-send'].includes(message.op)) throw Error('E2E permits only project and text-review RPCs');
       globalThis.__projectE2ECalls.push({op:message.op,projectId:message.projectId||message.batch?.projectId,batchId:message.batchId||message.batch?.batchId});
       return send(${JSON.stringify(hostName)}, message, ...rest);
     };
@@ -133,7 +133,17 @@ async function run() {
   git('init', '-q'); git('config', 'user.name', 'Kepler E2E'); git('config', 'user.email', 'kepler-e2e@example.invalid');
   git('add', 'index.html', 'check.cjs'); git('commit', '-qm', 'test: isolated fixture baseline');
   report.baselineCommit = git('rev-parse', 'HEAD');
+  const received = [];
+  const proposed = 'Fictional model: shorten the heading while keeping its meaning.';
   server = http.createServer((req, res) => {
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      let body = '';
+      req.setEncoding('utf8'); req.on('data', chunk => {body += chunk;}); req.on('end', () => {
+        received.push(body);
+        res.writeHead(200, {'Content-Type':'application/json'});
+        res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify({proposal:proposed,needsConfirmation:true})}}]}));
+      }); return;
+    }
     if (req.url === '/BUILD.json') { res.writeHead(200, {'Content-Type': 'application/json'}); return res.end('{"test":"isolated-local-e2e"}'); }
     res.writeHead(200, {'Content-Type': 'text/html;charset=utf-8'}); res.end(fs.readFileSync(path.join(repo, 'index.html')));
   });
@@ -150,6 +160,7 @@ async function run() {
   const installedConfig = JSON.parse(fs.readFileSync(config, 'utf8'));
   assert.equal(installedConfig.defaultThread, null); assert.equal(installedConfig.codexPath, queueGuard);
   assert(path.resolve(installed.launcher).startsWith(hostDir + path.sep), 'launcher 留在隔离主机目录');
+  writeJSON(config,{...installedConfig,enableLocalReviewModelSend:true,reviewModel:{kind:'openai-compatible-local',endpoint:'http://127.0.0.1:'+server.address().port+'/v1/chat/completions',model:'release-fixture',timeoutMs:5000,maxOutputTokens:512}});
   registryHome = path.dirname(installedConfig.dataRoot); report.installer = installed;
   manifestText = JSON.stringify({name: hostName, description: 'Isolated Kepler project E2E', path: installed.launcher, type: 'stdio', allowed_origins: ['chrome-extension://' + extensionId + '/']}, null, 2);
   const hosts = path.join(profile, 'NativeMessagingHosts'); fs.mkdirSync(hosts, {recursive: true, mode: 0o700});
@@ -216,6 +227,33 @@ async function run() {
   });
   let commit, resultArgs;
   const branch = 'codex/project-local-e2e';
+  await check('真实注册主机经回环测试服务返回文字建议，原编辑器显式领取', async () => {
+    await page.bringToFront();
+    await ui.locator('[data-edit="1"]').click();
+    await ui.locator('.ka-review-state').filter({hasText:'尚未作出决定'}).waitFor();
+    const [preview] = await Promise.all([context.waitForEvent('page'),ui.locator('[data-action=review-model-preview-open]').click()]);
+    await preview.waitForURL('chrome-extension://'+extensionId+'/review-model-preview.html#*');
+    await preview.locator('#prepare').click();
+    await preview.locator('#result').waitFor({state:'visible'});
+    assert.equal(received.length,0);
+    const expectedBody=await preview.locator('#body').textContent();
+    assert.equal(expectedBody.includes('data:image/'),false);
+    await preview.locator('#send').click();
+    await preview.locator('#send-result').waitFor({state:'visible'});
+    assert.equal(await preview.locator('#proposal').textContent(),proposed);
+    assert.equal(received.length,1); assert.deepEqual(JSON.parse(received[0]),JSON.parse(expectedBody));
+    const outbound=JSON.parse(JSON.parse(received[0]).messages.at(-1).content);
+    assert.deepEqual(Object.keys(outbound).sort(),['expected','observed','reproduction','text']);
+    assert.equal(outbound.text,originalComment);
+    await page.bringToFront();
+    await ui.locator('[data-action=review-model-preview-receive]').click();
+    await eventually(async () => (await ui.locator('[name=review-proposal]').inputValue())===proposed,'原编辑器显示回环建议');
+    assert.equal(await ui.locator('[name=text]').inputValue(),originalComment);
+    assert.equal(await worker.evaluate(async()=>(await chrome.storage.local.get('kp-annotate-review-decisions-v1'))['kp-annotate-review-decisions-v1']),undefined);
+    await ui.locator('[data-action=cancel]').click();
+    await preview.close();
+    return {requests:received.length,scope:'text-only fixture, no production model'};
+  });
   await check('原话生成需求 Markdown，codex 分支真实检查先红后绿并提交', async () => {
     const requirements = '# 批注需求\n\n项目：' + report.projectId + '\n\n批次：' + report.batchId + '\n\n## #' + originalItem.id + '\n\n原话：' + originalItem.rawComment + '\n\n版本：' + originalItem.revision + '\n\n证据：' + originalItem.evidence.screenshot + '\n\n验收：主标题为“' + newTitle + '”，执行 node check.cjs 通过。\n';
     fs.writeFileSync(path.join(repo, 'requirements.md'), requirements);
